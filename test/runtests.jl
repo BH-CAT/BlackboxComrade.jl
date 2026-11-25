@@ -1058,19 +1058,6 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
         @test BB.data_paths(Dict("paths" => Dict("file" => "d.uvfits", "array" => "/a.txt")); base_dir = dir) ==
             (; file = joinpath(dir, "d.uvfits"), array = "/a.txt")
         @test isnothing(BB.data_paths(Dict("paths" => Dict("file" => "d.uvfits", "path_mode" => "cwd"))).array)
-
-        # `move_state` and `restore_moves!` read and set these fields of Comrade's MoveSet, the
-        # whole of the state its calls change; a MoveSet that holds other fields fails here.
-        @test fieldnames(Comrade.MoveSet) == (
-            :moves, :dists, :ctx, :rounds, :initial_scale, :target_accept, :stats, :free, :output,
-            :compiled, :seconds, :tally,
-        )
-        @test fieldtype(Comrade.MoveSet, :stats) == Vector{Comrade._MoveStats}
-        @test fieldnames(Comrade._MoveStats) == (:logscales, :counts, :bystep)
-        @test fieldtype(Comrade.MoveSet, :seconds) == Base.RefValue{Float64}
-        @test fieldtype(Comrade.MoveSet, :tally) == Comrade._MoveTally
-        @test ismutabletype(Comrade._MoveTally)
-        @test fieldnames(Comrade._MoveTally) == (:accepted, :calls, :seconds, :first)
     end
 
     @testset "sky config + grid snapping" begin
@@ -1762,6 +1749,32 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     @test BB.Serialization.deserialize(out) == summary
                 end
 
+                # The move families of the compiled kinetic blocks propose what the moves do.
+                @testset "move families propose as the moves, member by member" begin
+                    plain = [MoveSpec(; kind) for kind in ("flux_gain", "field_scale", "rho_field", "mean_field")]
+                    banded = [MoveSpec(; kind, band_limit = 1.0) for kind in ("field_scale", "rho_field")]
+                    for specs in (plain, banded)
+                        mps = BB.build_move_families(postm, specs, θs[1])
+                        @test keys(first(mps)) == (:family, :τ, :n, :target_accept, :counts)
+                        msf = build_moves(postm, specs, θs[1])
+                        names = Comrade.move_name.(msf.moves)
+                        @test [Comrade.member_name(mp.family, k) for mp in mps for k in 1:Comrade.nmembers(mp.family)] == collect(names)
+                        @test reduce(vcat, [mp.τ for mp in mps]) == msf.initial_scale
+                        x = Comrade.inverse(msf.ctx.view.tbase, θs[2])
+                        for mp in mps, k in 1:Comrade.nmembers(mp.family)
+                            j = findfirst(==(Comrade.member_name(mp.family, k)), names)
+                            @test Comrade.likelihood_invariant(mp.family) == msf.free[j]
+                            xf, lf = Comrade.propose(mp.family, k, x, 0.1)
+                            xm, lm = Comrade.propose(msf.moves[j], x, 0.1, msf.ctx)
+                            @test maximum(abs, xf .- xm) < 1.0e-12 * maximum(abs, x)
+                            @test abs(lf - lm) < 1.0e-10 * (1 + abs(lm))
+                        end
+                    end
+                    @test_throws "move \"phase_sheet\" is not a move family" BB.build_move_families(
+                        postm, [MoveSpec(; kind = "phase_sheet")], θs[1]
+                    )
+                end
+
                 @testset "moves that do not apply are rejected up front" begin
                     @test_throws "unknown move kind \"gain_phase\"" build_moves(postm, [MoveSpec(; kind = "gain_phase")], θs[1])
                     @test_throws "params [\"z\"] are not among the non-centered sky fields" build_moves(
@@ -1888,6 +1901,28 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     hnames = filter(startswith("chain_hyper"), Comrade.move_name.(sms.moves))
                     @test "chain_hyper[lg1.σ]" in hnames && "chain_hyper[lg1.τ]" in hnames
                     @test all(sms.free)
+                    @testset "flux_gain and chain_hyper families propose as the moves" begin
+                        fams = BB.build_move_families(
+                            posts, [MoveSpec(; kind) for kind in ("flux_gain", "chain_hyper")], θd[1]; space = std
+                        )
+                        names = Comrade.move_name.(sms.moves)
+                        x = us[2]
+                        for mp in fams, k in 1:Comrade.nmembers(mp.family)
+                            f = mp.family
+                            xf, lf = Comrade.propose(f, k, x, 0.1)
+                            if f isa BB.FluxGain
+                                xm, lm = Comrade.propose(sms.moves[findfirst(==("flux_gain"), names)], x, 0.1, sms.ctx)
+                            else
+                                field, site = f.labels[k]
+                                m = sms.moves[findfirst(==("chain_hyper[$(f.term).$field]"), names)]
+                                u = [s == site ? 0.1 : 0.0 for s in m.sites]
+                                xm, lms = Comrade.propose(m, x, u, sms.ctx)
+                                lm = lms[findfirst(==(site), m.sites)]
+                            end
+                            @test maximum(abs, xf .- xm) < 1.0e-10 * (1 + maximum(abs, x))
+                            @test abs(lf - lm) < 1.0e-8 * (1 + abs(lm))
+                        end
+                    end
                     @testset "check_move (StdNormal): $(Comrade.move_name(m))" for (m, τ) in zip(sms.moves, sms.initial_scale)
                         nprior = Comrade.move_name(m) in ("phase_sheet", "chain_hyper[lg1.σ]", ksmoves...) ? 200 : 0
                         check_move(m, posts, θd; space = std, nprior, τ, rng = Random.Xoshiro(22))

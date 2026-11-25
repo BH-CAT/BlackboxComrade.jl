@@ -56,9 +56,234 @@ function KineticSamplers.logdensity_and_hessian_vector_product(t::LatentTarget, 
     return Comrade.logdensityof(t.tpost, x), hv
 end
 
-# Device buffers are freed only when Julia collects their wrappers, which it does not do on
-# device memory pressure.
-collect_device_garbage(block) = block % 50 == 0 ? GC.gc() : (block % 5 == 0 && GC.gc(false))
+"""
+    KineticBlocks(ℓ, families)
+
+The compiled programs of a KineticSamplers run on the latent target `ℓ` (a
+[`LatentTarget`](@ref)), with the move families `families` (device copies, in the order of
+the `Comrade.move_params` that [`run_moves!`](@ref) is given), and what they reuse: the block
+programs and trace buffers by kind of block, the program of the moves, the device copies of
+the last inverse mass and recorder, and the seconds spent compiling.
+"""
+mutable struct KineticBlocks{L, F <: Tuple}
+    const ℓ::L
+    const families::F
+    const programs::Dict{Any, Any}
+    const traces::Dict{Any, Any}
+    moves::Any
+    mass::Any
+    device_mass::Any
+    recorder::Any
+    device_recorder::Any
+    compile_seconds::Float64
+end
+
+KineticBlocks(ℓ, families) = KineticBlocks(
+    ℓ, families, Dict{Any, Any}(), Dict{Any, Any}(), nothing, nothing, nothing, nothing, nothing, 0.0
+)
+
+"""
+    run_block!(blocks::KineticBlocks, rngs, blk, chains) -> trace
+
+Runs the block `blk` from `chains` with the device generators `rngs`, one per chain:
+`KineticSamplers.run_recorded` of `blk.n` steps of the `KineticSamplers.FixedKernel`
+`blk.kernel` with the recorder `blk.recorder`, in a trace of `blk.capacity` steps (`blk` as
+`KineticSamplers.next_block` returns it). The program writes the chains and the trace into the
+memory of `chains` and of the trace of the last block of the same kind, and is compiled once
+per kind of block (`KineticSamplers.block_key`); the number of steps is an input of the
+program, so one program runs blocks of any length up to `blk.capacity`. Returns the trace,
+valid until the next block of its kind.
+"""
+function run_block!(blocks::KineticBlocks, rngs, blk, chains)
+    kernel = blk.kernel
+    kernel isa KineticSamplers.FixedKernel ||
+        throw(ArgumentError("a kinetic block runs a KineticSamplers.FixedKernel, got a $(typeof(kernel))"))
+    _check_generators(rngs, chains)
+    capacity = blk.capacity
+    0 <= blk.n <= capacity ||
+        throw(ArgumentError("a block of $(blk.n) steps does not fit a trace of $capacity"))
+    key = KineticSamplers.block_key(blk)
+    trace = get!(blocks.traces, key) do
+        Θ = Array{Reactant.unwrapped_eltype(chains.state.θ)}(undef, size(chains.state.θ))
+        Reactant.to_rarray(KineticSamplers.chains_trace(blk.recorder, kernel.alg, Θ, capacity, kernel.params))
+    end
+    device_blk = (;
+        kernel = KineticSamplers.FixedKernel(kernel.alg, _device_params!(blocks, kernel.params)),
+        n = Reactant.ConcreteRNumber(blk.n), recorder = _device_recorder!(blocks, blk.recorder),
+    )
+    args = (rngs, device_blk, chains, trace)
+    program = get!(blocks.programs, key) do
+        t = @elapsed program = _compile_block(blocks.ℓ, capacity, args)
+        blocks.compile_seconds += t
+        @info @sprintf("compiled the block program of %d steps in %.0f s", capacity, t)
+        program
+    end
+    program(args...)
+    return trace
+end
+
+function _check_generators(rngs, chains)
+    length(rngs) == size(chains.state.θ, 2) ||
+        throw(DimensionMismatch("$(length(rngs)) generators for $(size(chains.state.θ, 2)) chains"))
+    allequal(r.algorithm for r in rngs) ||
+        throw(ArgumentError("the chains' generators must share one algorithm"))
+    return nothing
+end
+
+function _compile_block(ℓ, capacity, args)
+    function mcmc_block(rngs, blk, chains, trace)
+        next, next_trace = KineticSamplers.run_recorded(
+            rngs, ℓ, blk.kernel, chains, blk.n, blk.recorder; capacity
+        )
+        _write_into!(chains, next)
+        _write_into!(trace, next_trace)
+        return nothing
+    end
+    return Reactant.@compile mcmc_block(args...)
+end
+
+"""
+    run_moves!(blocks::KineticBlocks, rngs, chains, mps) -> stats
+
+The steps of each move family of the `Comrade.move_params` `mps` on every chain of `chains`,
+`mp.n` steps of each, each step batched over the chains, with the device generators `rngs`,
+one per chain; the chains continue from the positions the families reach, with their
+velocities and the log density and gradient there, written into the memory of `chains`. One
+program, compiled at the first call, runs the moves of every block; the step counts and
+scales are its inputs. Returns the statistics of the steps on the device: for each family,
+its `member`, `logα` and `accepted` with one column per chain.
+"""
+function run_moves!(blocks::KineticBlocks, rngs, chains, mps)
+    _check_generators(rngs, chains)
+    length(mps) == length(blocks.families) ||
+        throw(DimensionMismatch("$(length(mps)) move families for the $(length(blocks.families)) of the blocks"))
+    device_mps = map(mp -> (; τ = Reactant.to_rarray(mp.τ), n = Reactant.ConcreteRNumber(mp.n), nmax = mp.n), mps)
+    args = (rngs, chains, device_mps)
+    if isnothing(blocks.moves)
+        t = @elapsed blocks.moves = _compile_moves(blocks.ℓ, blocks.families, args)
+        blocks.compile_seconds += t
+        @info @sprintf("compiled the program of %d move families in %.0f s", length(mps), t)
+    end
+    return blocks.moves(args...)
+end
+
+# The log density and the move families are captured by the program, as constants.
+function _compile_moves(ℓ, families, args)
+    function move_block(rngs, chains, mps)
+        next, stats = _move_chains(rngs, ℓ, families, chains, mps)
+        _write_into!(chains, next)
+        return stats
+    end
+    return Reactant.@compile move_block(args...)
+end
+
+# The chains after the steps of the move families `families`, with the step counts and scales
+# of `mps`, on every chain, with their velocities, and the statistics of the steps: for each
+# family, its `member`, `logα` and `accepted` with one column per chain. Each chain draws its
+# random numbers from its own generator beforehand; each step runs batched over the chains.
+_move_chains(rngs, ℓ, families, chains, ::Tuple{}) = chains, ()
+
+function _move_chains(rngs, ℓ, families, chains, mps)
+    state = chains.state
+    Θ = state.θ
+    K = size(Θ, 2)
+    stats = ()
+    for (family, mp) in zip(families, mps)
+        Θ, s = _batched_family_steps(rngs, ℓ.tpost, family, mp, Θ, K)
+        stats = (stats..., s)
+    end
+    logp, grad = KineticSamplers.batch_chains(K, (;), Θ) do _, θ
+        LogDensityProblems.logdensity_and_gradient(ℓ, θ)
+    end
+    return KineticSamplers.Chains(_with_positions(state, Θ, logp, grad)), stats
+end
+
+# `mp.n` steps of `family` from the columns of `Θ`, one step of every chain per iteration.
+function _batched_family_steps(rngs, tpost, family, mp, Θ, K)
+    m = Comrade.nmembers(family)
+    draws = [Comrade._family_draws(r, mp.τ, m, mp.nmax) for r in rngs]
+    member, steps, logu = ntuple(i -> reduce(hcat, [d[i] for d in draws]), 3)
+    logp = if Comrade.likelihood_invariant(family)
+        Reactant.promote_to(Reactant.TracedRArray{Float64, 1}, zeros(K))
+    else
+        first(KineticSamplers.batch_chains((_, θ) -> (Comrade.logdensityof(tpost, θ),), K, (;), Θ))
+    end
+    logα = copy(Reactant.promote_to(Reactant.TracedRArray{Float64, 2}, fill(NaN, mp.nmax, K)))
+    accepted = copy(Reactant.promote_to(Reactant.TracedRArray{Float64, 2}, zeros(mp.nmax, K)))
+    Θ = copy(Θ)
+    # Defined outside the traced loop: a function defined in its body that closes over traced
+    # values breaks the loop.
+    step = (_, θ, lp, k, u, lu) -> _accept_as_number(Comrade.mh_step(tpost, family, θ, k, u, lu, lp))
+    Reactant.@trace track_numbers = false for s in 1:mp.n
+        Θ, logp, step_logα, step_accepted = KineticSamplers.batch_chains(
+            step, K, (;), Θ, logp, _row(member, s), _row(steps, s), _row(logu, s)
+        )
+        logα = _with_row(logα, step_logα, s)
+        accepted = _with_row(accepted, step_accepted, s)
+    end
+    slot = Reactant.promote_to(Reactant.TracedRArray{Int, 1}, collect(1:mp.nmax))
+    return Θ, (; member = ifelse.(slot .<= mp.n, member, 0), logα, accepted)
+end
+
+_accept_as_number((x, lp, logα, accept)) = (x, lp, logα, ifelse(accept, 1.0, 0.0))
+
+_row(A, s) = Reactant.Ops.reshape(Reactant.Ops.dynamic_slice(A, [s, 1], [1, size(A, 2)]), [size(A, 2)])
+_with_row(A, v, s) = Reactant.Ops.dynamic_update_slice(A, Reactant.Ops.reshape(v, [1, length(v)]), [s, 1])
+
+_with_positions(state::KineticSamplers.IsokineticState, Θ, logp, grad) =
+    KineticSamplers.IsokineticState(Θ, copy(state.u), logp, grad)
+_with_positions(::KineticSamplers.WalnutsState, Θ, logp, grad) = KineticSamplers.WalnutsState(Θ, logp, grad)
+
+# Copies the arrays of `src` into those of `dst`, which has the same structure.
+_write_into!(dst::AbstractArray, src::AbstractArray) = (copyto!(dst, src); nothing)
+_write_into!(dst::Number, src) =
+    throw(ArgumentError("a block writes its chains and trace into arrays, not into the number $dst"))
+
+function _write_into!(dst, src)
+    typeof(dst).name === typeof(src).name ||
+        throw(ArgumentError("cannot write a $(typeof(src)) into a $(typeof(dst))"))
+    for i in 1:fieldcount(typeof(dst))
+        _write_into!(getfield(dst, i), getfield(src, i))
+    end
+    return nothing
+end
+
+# `params` on the device, with its inverse mass moved there once per fit.
+function _device_params!(blocks::KineticBlocks, params)
+    mass = params.inverse_mass
+    if blocks.mass !== mass
+        blocks.mass = mass
+        blocks.device_mass = Reactant.to_rarray(mass; track_numbers = Number)
+    end
+    values = map(ConstructionBase.getproperties(params)) do v
+        v === mass ? blocks.device_mass : Reactant.to_rarray(v; track_numbers = Number)
+    end
+    return ConstructionBase.setproperties(params, values)
+end
+
+function _device_recorder!(blocks::KineticBlocks, recorder)
+    fieldcount(typeof(recorder)) == 0 && return recorder
+    if blocks.recorder !== recorder
+        blocks.recorder = recorder
+        blocks.device_recorder = Reactant.to_rarray(recorder; track_numbers = Number)
+    end
+    return blocks.device_recorder
+end
+
+"""
+    adapt_families!(mps, stats, phase)
+
+`Comrade.adapt_scales!` of each move family of the `Comrade.move_params` `mps` with the
+statistics `stats` of [`run_moves!`](@ref), chain after chain, in the sampler
+phase `phase` (`:warmup` or `:sampling`).
+"""
+function adapt_families!(mps, stats, phase)
+    host = map(s -> map(Array, s), stats)
+    for k in axes(first(host).member, 2), (mp, s) in zip(mps, host)
+        Comrade.adapt_scales!(mp, map(a -> a[:, k], s), phase)
+    end
+    return mps
+end
 
 """
     sample_kinetic(out, post, xopt, strategy, rng; starts=nothing, resume=false, inputs=nothing)
@@ -105,9 +330,11 @@ follow, whose energy statistics are logged per chain; if they fail
 Every `strategy.checkpoint_minutes` minutes of wall time (none for 0), at the end of a block,
 the warmup writes a checkpoint to `out/mclmc_warmup_checkpoint.jls` or
 `out/walnuts_warmup_checkpoint.jls`, replacing the one before: KineticSamplers' warmup state
-(see `KineticSamplers.WarmupCheckpoint`), the `WarmupRecord`, the scalar parameters of the final
-phase that [`warn_trends`](@ref) checks, the state of `rng` and of the moves, whose step scales
-adapt in the warmup, the seeds of the sampling generators, the elapsed time, and `inputs`, the
+with the chains and their generators (a `KineticSamplers.WarmupCheckpoint`), the
+`WarmupRecord`, the scalar parameters of the final phase that [`warn_trends`](@ref) checks, the
+state of `rng`, the step scales and counts of the moves (see [`move_state`](@ref)), whose step
+scales adapt in the warmup, the seeds of the sampling generators, the elapsed time, and
+`inputs`, the
 SHA-256 digests of the run's model inputs, the image, instrument and data configs and the
 data and array files (see [`input_digests`](@ref)), or `nothing`. Each
 checkpoint is written to a file with the suffix `.tmp` and then renamed, so the checkpoint
@@ -129,9 +356,17 @@ Sampling keeps `strategy.nsample` draws per chain, chain `k` written as a Comrad
 directory `out/chain_k`: for MCLMC the last position of every `strategy.thin`-th block, so the
 chains run `strategy.nsample * strategy.thin` blocks and each kept draw's `num_grads`, `time`,
 `divergent` and `halved` count all the blocks since the previous kept draw; every draw for WALNUTS
-(`WALNUTS(; max_depth = strategy.max_tree_depth)`). The moves of `strategy` run on every chain
-in every phase of the warmup and in sampling, every $(MCLMC_MOVE_BLOCKS) blocks for MCLMC
-and every $(WALNUTS_MOVE_BLOCKS) blocks for WALNUTS; a chain that moved restarts at its new position. Returns about
+(`WALNUTS(; max_depth = strategy.max_tree_depth)`).
+
+The moves of `strategy` run on every chain in every phase of the warmup and in sampling,
+every $(MCLMC_MOVE_BLOCKS) blocks for MCLMC and every $(WALNUTS_MOVE_BLOCKS) blocks for
+WALNUTS. They are move families (see [`build_move_families`](@ref)) that run after the
+block's steps in one compiled program of their own (see [`run_moves!`](@ref)), each chain from
+its own generator; the chains then continue from the positions they reach with their
+velocities. Every block runs in one program per kind of block (see [`run_block!`](@ref)).
+`out/moves.jls` holds the statistics of each member of the families
+(see [`family_summary`](@ref)), rewritten after every block with moves, and the log reports
+them at the end. Returns about
 $(KINETIC_RETURNED_DRAWS) draws, evenly thinned from each chain, as a draws × chains
 `PosteriorSamples`; the chains on disk keep every draw (see [`load_kinetic_chains`](@ref)).
 After MCLMC sampling, [`trajectory_report`](@ref) logs the autocorrelation times of the scalar
@@ -205,28 +440,19 @@ function sample_kinetic(
     restart_rngs = host_rngs(K)
     rngs = KineticSamplers.backend_rngs(ADTypes.AutoReactant(), host_rngs(K))
 
-    moves = isempty(strategy.moves) ? nothing : build_moves(
-            post_cpu, strategy.moves, xopt; space, output = joinpath(mkpath(out), "moves.jls")
-        )
-    function move_chains(chains, phase, step, total)
-        Θh = Array(chains.state.θ)
-        moved = false
-        for k in axes(Θh, 2)
-            x = Reactant.to_rarray(Θh[:, k])
-            x′ = moves(x, tpost, phase, rng; step, total, report = false)
-            if x′ !== x
-                Θh[:, k] = Array(x′)
-                moved = true
-            end
-        end
-        GC.gc()
-        moved || return chains
-        # Each move leaves the posterior of the position invariant, and the velocity is
-        # independent of the position, so the chains keep their velocities and the trajectory
-        # length still sets how long those persist.
-        return KineticSamplers.reposition_chains(
-            target, phase === :warmup ? warmup_alg : alg, chains, Θh
-        )
+    moves = isempty(strategy.moves) ? nothing :
+        build_move_families(post_cpu, strategy.moves, xopt; space)
+    moves_file = joinpath(mkpath(out), "moves.jls")
+    mps = something(moves, ())
+    blocks = KineticBlocks(target.ℓ, map(mp -> _device_family(mp.family), mps))
+    # The step scales adapt in the warmup.
+    function moved_block!(rngs, blk, chains, block_index, phase)
+        moving = !isnothing(moves) && block_index % layout.move_blocks == 0
+        trace = run_block!(blocks, rngs, blk, chains)
+        moving || return chains, trace
+        adapt_families!(mps, run_moves!(blocks, rngs, chains, mps), phase)
+        serialize(moves_file, family_summary(mps))
+        return chains, trace
     end
 
     # The scalar parameters that still trend at the end of this run's warmup.
@@ -270,9 +496,10 @@ function sample_kinetic(
             (strategy.thin > 1 ? ", one every $(strategy.thin) blocks" : "") * "; $(repr(alg))"
         # Drawn from `rng` before a checkpoint restores it; a resumed warmup sets these
         # generators to its saved states.
-        warmup_rngs = host_rngs(K)
+        warmup_rngs = KineticSamplers.backend_rngs(ADTypes.AutoReactant(), host_rngs(K))
         settings = warmup_settings(strategy, d, warmup_alg)
         if isnothing(saved)
+            ws, chains = KineticSamplers.warmup_state(warmup_rngs, target, adapt, warmup_alg, Θ; check = false)
             record = WarmupRecord(joinpath(out, "warmup"), K)
             final_scalars = Vector{Vector{Pair{String, Float64}}}[]
             elapsed = 0.0
@@ -291,34 +518,24 @@ function sample_kinetic(
             copy!(rng, saved.rng)
             restore_moves!(moves, saved.moves)
             foreach((r, seed) -> copyto!(r.seed, seed), rngs, saved.sampling_seeds)
+            foreach((r, s) -> copyto!(r.seed, s.seed), warmup_rngs, saved.warmup.rngs)
+            ws = saved.warmup.state
+            chains = Reactant.to_rarray(saved.warmup.chains; track_numbers = Number)
             elapsed = saved.seconds
-            p = saved.warmup.position
+            p = ws.position
             @info "$name warmup resumes after block $(p.block), in its $(p.phase) phase at " *
                 "$(p.steps) $(layout.unit) per chain, from $checkpoint_file"
+            # The warmup state continues in the memory of the checkpoint; the rest of it is
+            # not needed.
+            saved = nothing
         end
         t0 = time() - elapsed
-        last_checkpoint = Ref(time())
-        function checkpoint(snapshot, position)
-            time() - last_checkpoint[] >= 60 * strategy.checkpoint_minutes || return nothing
-            tc = time()
-            write_warmup_checkpoint(
-                checkpoint_file, (;
-                    settings, inputs, warmup = snapshot(), record = record_state(record),
-                    final_scalars, rng = copy(rng),
-                    moves = isnothing(moves) ? nothing : move_state(moves),
-                    sampling_seeds = [Array(r.seed) for r in rngs], seconds = time() - t0,
-                )
-            )
-            last_checkpoint[] = time()
-            @info @sprintf(
-                "%s warmup checkpoint after block %d (%s) written to %s in %.0f s",
-                name, position.block, position.phase, checkpoint_file, time() - tc
-            )
-            _flush_logs()
-            return nothing
-        end
-        function between_blocks(chains, info)
-            collect_device_garbage(info.block)
+        last_checkpoint = time()
+        while !KineticSamplers.finished(ws)
+            blk = KineticSamplers.next_block(ws)
+            chains, trace = moved_block!(warmup_rngs, blk, chains, ws.position.block + 1, :warmup)
+            chains = KineticSamplers.observe!(ws, warmup_rngs, target, chains, trace)
+            info = ws.position
             logp = Array(chains.state.logp)
             record_block!(record, info, time() - t0, logp)
             if info.block % log_blocks == 0
@@ -335,21 +552,29 @@ function sample_kinetic(
                 Θh = Array(chains.state.θ)
                 push!(final_scalars, [scalar_leaves(Comrade.transform(tb, Θh[:, k])) for k in axes(Θh, 2)])
             end
-            if !isnothing(moves) && info.block % layout.move_blocks == 0
-                total = info.phase === :adaptation ? nadapt : nothing
-                chains = move_chains(chains, :warmup, info.steps, total)
+            if strategy.checkpoint_minutes > 0 && time() - last_checkpoint >= 60 * strategy.checkpoint_minutes
+                tc = time()
+                write_warmup_checkpoint(
+                    checkpoint_file, (;
+                        settings, inputs,
+                        warmup = KineticSamplers.WarmupCheckpoint(
+                            adapt, warmup_alg, target, ws, chains, warmup_rngs, warmup_rngs
+                        ),
+                        record = record_state(record), final_scalars, rng = copy(rng),
+                        moves = isnothing(moves) ? nothing : move_state(moves),
+                        sampling_seeds = [Array(r.seed) for r in rngs], seconds = time() - t0,
+                    )
+                )
+                last_checkpoint = time()
+                @info @sprintf(
+                    "%s warmup checkpoint after block %d (%s) written to %s in %.0f s",
+                    name, info.block, info.phase, checkpoint_file, time() - tc
+                )
             end
             _flush_logs()
-            return chains
         end
-        chains, params, history = KineticSamplers.warmup(
-            warmup_rngs, target, adapt, warmup_alg, Θ; between_blocks, check = false,
-            checkpoint = strategy.checkpoint_minutes > 0 ? checkpoint : nothing,
-            resume = isnothing(saved) ? nothing : saved.warmup
-        )
-        # The warmup continued in the memory of the checkpoint, which it changed; dropping it
-        # frees that memory, the records among it.
-        saved = nothing
+        params = KineticSamplers.parameters(ws)
+        history = KineticSamplers.warmup_history(ws)
         write_trace(record)
         foreach(flush_draws!, record.writers)
         if alg isa KineticSamplers.MCLMC
@@ -376,15 +601,19 @@ function sample_kinetic(
         rm(checkpoint_file; force = true)
     end
 
-    params = Reactant.to_rarray(params; track_numbers = Number)
     if alg isa KineticSamplers.MCLMC && done == 0 && !strategy.bias_tuning
         if isnothing(check)
             @info "MCLMC bias check skipped: sampler.bias_steps = 0"
         else
-            chains = _bias_diagnostic(rngs, target, alg, params, chains, d, check, trends)
+            device_params = Reactant.to_rarray(params; track_numbers = Number)
+            chains = _bias_diagnostic(rngs, target, alg, device_params, chains, d, check, trends)
         end
     end
-    chains, trace = check_chains(target, rngs, alg, params, chains, block, d)
+    sampling_block = (;
+        kernel = KineticSamplers.FixedKernel(alg, params), n = block, recorder = layout.recorder,
+        capacity = block,
+    )
+    alg isa KineticSamplers.MCLMC && check_mclmc(blocks, rngs, sampling_block, chains, d)
     writers = [ChainDrawWriter(dir) for dir in chain_dirs]
     scalars = [Vector{Float64}[] for _ in 1:K]
     scalar_names = String[]
@@ -392,14 +621,11 @@ function sample_kinetic(
     health = nothing
     thin = strategy.thin
     nblocks = strategy.nsample * thin ÷ layout.draws
-    ndraws = nblocks * layout.draws
     seen, pending = 0, nothing
     t0 = time()
     for b in (done * thin ÷ layout.draws + 1):nblocks
         tb0 = time()
-        chains, trace = KineticSamplers.run_block(
-            rngs, target, alg, params, chains, trace, block, layout.recorder
-        )
+        chains, trace = moved_block!(rngs, sampling_block, chains, b, :sampling)
         draws = block_draws(alg, chains, trace, time() - tb0)
         for (Θh, stats) in draws
             counts = [draw_health(alg, s) for s in stats]
@@ -417,10 +643,6 @@ function sample_kinetic(
             end
             pending = nothing
         end
-        if !isnothing(moves) && b % layout.move_blocks == 0
-            chains = move_chains(chains, :sampling, b * layout.draws, ndraws)
-        end
-        collect_device_garbage(b)
         if b % log_blocks == 0 || b == nblocks
             @info @sprintf(
                 "%s sampling %d/%d draws per chain: %s, log density %s (%.0f s)",
@@ -438,7 +660,7 @@ function sample_kinetic(
             host_params.trajectory_length, thin * block, d
         )
     end
-    isnothing(moves) || foreach(move_summary(moves)) do m
+    foreach(family_summary(mps)) do m
         @info "move $(m.name): warmup $(m.warmup.accepted)/$(m.warmup.proposed), " *
             "sampling $(m.sampling.accepted)/$(m.sampling.proposed) accepted" * _scale_text(m.τ)
     end
@@ -583,12 +805,12 @@ merge_draw_stats(a, b) = (;
 # The draws of a sampling block that took `seconds`, as (positions `d × K`, statistics of each
 # chain) pairs.
 function block_draws(::KineticSamplers.MCLMC, chains, trace, seconds)
-    Θh = Array(chains.state.θ)
-    logp, grads = Array(trace.logp), Array(trace.num_grads)
+    Θh, logp = Array(chains.state.θ), Array(chains.state.logp)
+    grads = Array(trace.num_grads)
     diverged, halvings = Array(trace.diverged), Array(trace.step_halvings)
     stats = map(axes(Θh, 2)) do k
         (;
-            logp = logp[end, k], num_grads = sum(view(grads, :, k)), time = seconds / size(Θh, 2),
+            logp = logp[k], num_grads = sum(view(grads, :, k)), time = seconds / size(Θh, 2),
             divergent = count(view(diverged, :, k)), halved = count(>(0), view(halvings, :, k)),
         )
     end
@@ -647,20 +869,13 @@ function _chain_dirs(out)
     return [joinpath(out, n) for n in names]
 end
 
-check_chains(target, rngs, alg::KineticSamplers.MCLMC, params, chains, block, d) =
-    check_mclmc(target, rngs, alg, params, chains, block, d)
-check_chains(target, rngs, ::KineticSamplers.WALNUTS, params, chains, block, d) = (chains, nothing)
-
-# Runs MCLMC_CHECK_BLOCKS blocks and applies KineticSamplers' end-of-warmup energy check to them,
-# logging each chain's statistics first; a failed check is a warning.
-function check_mclmc(target, rngs, alg, params, chains, block, d)
-    recorder = KineticSamplers.NoPositions()
-    trace = nothing
+# Runs MCLMC_CHECK_BLOCKS blocks of `blk` without moves and applies KineticSamplers'
+# end-of-warmup energy check to them, logging each chain's statistics first; a failed check is
+# a warning.
+function check_mclmc(blocks, rngs, blk, chains, d)
     energies = NamedTuple[]
     for _ in 1:MCLMC_CHECK_BLOCKS
-        chains, trace = KineticSamplers.run_block(
-            rngs, target, alg, params, chains, trace, block, recorder
-        )
+        trace = run_block!(blocks, rngs, blk, chains)
         push!(
             energies, (;
                 energy_error = Array(trace.energy_error), diverged = Array(trace.diverged),
@@ -682,7 +897,7 @@ function check_mclmc(target, rngs, alg, params, chains, block, d)
         err isa ErrorException || rethrow()
         @warn "MCLMC check failed, sampling continues: $(err.msg)"
     end
-    return chains, trace
+    return nothing
 end
 
 _host_mass(m) = (; stds = Array(m.stds), vecs = Array(m.vecs), vals = Array(m.vals))
