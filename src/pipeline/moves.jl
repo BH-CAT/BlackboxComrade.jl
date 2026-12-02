@@ -1,6 +1,6 @@
 # Metropolis–Hastings moves by kind (see `MoveSpec`): Comrade `AbstractMove`s for the
-# `between_chunks` hook of the Reactant NUTS sampler, and Comrade move families for the
-# compiled blocks of the KineticSamplers chains.
+# `between_chunks` hook of the Reactant NUTS sampler, and Comrade move families that run
+# between the blocks of the KineticSamplers chains.
 
 _sky_metadata(post) = post.skymodel.metadata
 
@@ -708,7 +708,7 @@ const _FAMILY_BUILDERS = Dict(
     FAMILY_KINDS
 
 The move kinds that [`build_move_families`](@ref) builds as Comrade move families, which run
-inside the compiled blocks of the KineticSamplers chains.
+between the blocks of the KineticSamplers chains.
 """
 const FAMILY_KINDS = Tuple(keys(_FAMILY_BUILDERS))
 
@@ -761,10 +761,10 @@ The statistics of each member of the move families of the `Comrade.move_params` 
 """
 family_summary(mps) = [
     (;
-            name = Comrade.member_name(mp.family, k), τ = mp.τ[k],
-            warmup = (proposed = mp.counts.warmup.proposed[k], accepted = mp.counts.warmup.accepted[k]),
-            sampling = (proposed = mp.counts.sampling.proposed[k], accepted = mp.counts.sampling.accepted[k]),
-        )
+        name = Comrade.member_name(mp.family, k), τ = mp.τ[k],
+        warmup = (proposed = mp.counts.warmup.proposed[k], accepted = mp.counts.warmup.accepted[k]),
+        sampling = (proposed = mp.counts.sampling.proposed[k], accepted = mp.counts.sampling.accepted[k]),
+    )
         for mp in mps for k in 1:Comrade.nmembers(mp.family)
 ]
 

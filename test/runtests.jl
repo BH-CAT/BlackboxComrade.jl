@@ -1749,7 +1749,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     @test BB.Serialization.deserialize(out) == summary
                 end
 
-                # The move families of the compiled kinetic blocks propose what the moves do.
+                # The move families of the kinetic chains propose what the moves do.
                 @testset "move families propose as the moves, member by member" begin
                     plain = [MoveSpec(; kind) for kind in ("flux_gain", "field_scale", "rho_field", "mean_field")]
                     banded = [MoveSpec(; kind, band_limit = 1.0) for kind in ("field_scale", "rho_field")]
