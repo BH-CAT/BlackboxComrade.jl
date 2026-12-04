@@ -35,7 +35,7 @@ using VLBIFiles
 using DataFrames
 using CSV
 using StructArrays
-using Accessors: @set
+using Accessors: @set, @optic, PropertyLens
 using ConstructionBase
 using BenchmarkTools
 

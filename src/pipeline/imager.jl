@@ -261,7 +261,7 @@ function _sample_reactant(out, post, xopt, strategy, restart, gimg, imgbase, tra
             post_cpu, strategy.moves, xopt;
             space = latent_space(strategy), output = joinpath(mkpath(out), "moves.jls")
         )
-    isnothing(moves) || @info "Moves between NUTS chunks (proposals per call): " *
+    isnothing(moves) || @info "Moves between NUTS chunks (sweeps per call): " *
         join(("$(m.name) ×$(m.rounds)" for m in move_summary(moves)), ", ")
     smplr = Comrade.ReactantNUTS(;
         n_adapts = strategy.nadapt, init_step_size = strategy.step_size,
@@ -336,7 +336,8 @@ end
 
 _scale_text(::Nothing) = ""
 _scale_text(τ::Real) = ", τ = $(@sprintf("%.3g", τ))"
-_scale_text(τ::AbstractVector) = ", τ = $(@sprintf("%.3g", minimum(τ)))–$(@sprintf("%.3g", maximum(τ))) over $(length(τ)) components"
+_scale_text(τ::AbstractVector) = length(τ) == 1 ? _scale_text(only(τ)) :
+    ", τ = $(@sprintf("%.3g", minimum(τ)))–$(@sprintf("%.3g", maximum(τ))) over $(length(τ)) members"
 
 """
     check_start(post, space, x) -> Float64

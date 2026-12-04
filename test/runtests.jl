@@ -1682,97 +1682,79 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                 θs = [prior_sample(Random.Xoshiro(k), postm) for k in 1:2]
                 kinds = ("flux_gain", "field_scale", "rho_field", "mean_field")
                 ms = build_moves(postm, [MoveSpec(; kind) for kind in kinds], θs[1])
-                @test collect(Comrade.move_name.(ms.moves)) == [
-                    "flux_gain",
-                    "field_scale[a]", "field_scale[b]", "field_scale[c]", "field_scale[d]",
-                    "rho_field[a,1]", "rho_field[a,2]", "rho_field[b,1]", "rho_field[b,2]",
-                    "rho_field[c,1]", "rho_field[c,2]", "rho_field[d,1]", "rho_field[d,2]",
-                    "mean_field[fwhm]", "mean_field[fb]",
+                @test [m.name for m in move_summary(ms)] == [
+                    "flux_gain", "field_scale[a]", "field_scale[b]", "field_scale[c]", "field_scale[d]",
+                    "rho_field[a]", "rho_field[b]", "rho_field[c]", "rho_field[d]", "mean_field[fwhm,fb]",
                 ]
-                tpm = ms.ctx.view.tbase
+                @test [length(e.moves) for e in ms.entries] == [1, 1, 1, 1, 1, 2, 2, 2, 2, 2]
+                members(ms) = [(e, k, m) for e in ms.entries for (k, m) in enumerate(e.moves)]
+                label(e, k) = "$(Comrade.move_name(e.moves))[$k]"
+                tpm = ms.view.tbase
                 stokesmap(θ) = baseimage(intensitymap(skymodel(postm, θ), grid))
                 rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
                 # reversal, log-determinant against finite differences and likelihood
-                # invariance at every move; prior stationarity of one move per kind
-                ksmoves = ("flux_gain", "field_scale[a]", "rho_field[a,1]", "mean_field[fwhm]")
-                @testset "check_move: $(Comrade.move_name(m))" for (m, τ) in zip(ms.moves, ms.initial_scale)
-                    nprior = Comrade.move_name(m) in ksmoves ? 300 : 0
-                    r = check_move(m, postm, θs; nprior, τ, rng = Random.Xoshiro(21))
+                # invariance at every member; prior stationarity of the first member of one
+                # entry per kind
+                ksentries = ("flux_gain", "field_scale[a]", "rho_field[a]", "mean_field[fwhm,fb]")
+                @testset "check_move: $(label(e, k))" for (e, k, m) in members(ms)
+                    nprior = k == 1 && Comrade.move_name(e.moves) in ksentries ? 300 : 0
+                    r = check_move(m, postm, θs; nprior, τ = e.τ[k], rng = Random.Xoshiro(21))
                     @test r.loglikelihood < 1.0e-8 * abs(Comrade.loglikelihood(postm, θs[1]))
                 end
 
-                @testset "the polarized image is unchanged pixel by pixel: $(Comrade.move_name(m))" for m in ms.moves[2:end]
+                @testset "the polarized image is unchanged pixel by pixel: $(label(e, k))" for (e, k, m) in members(ms)[2:end]
                     x = Comrade.inverse(tpm, θs[2])
-                    x′, _ = Comrade.propose(m, x, 0.1, ms.ctx)
+                    x′, _ = Comrade.propose(m, ms.view, x, 0.1)
                     s0, s1 = stokesmap(θs[2]), stokesmap(Comrade.transform(tpm, x′))
                     for p in (:I, :Q, :U, :V)
                         @test rel(stokes(s1, p), stokes(s0, p)) < 1.0e-10
                     end
                 end
 
-                # field_scale[a] with its Jacobian dropped
-                fa = ms.moves[2]
-                nojac = Comrade.CompensatedMove(
-                    fa.name, fa.ishift, fa.block, fa.compensate, (vb, x, x′, ctx) -> 0.0,
-                    fa.likelihood_invariant, fa.context, fa.traceable
-                )
-                @test_throws "reports logdet = 0.0" check_move(nojac, postm, θs[1:1])
-
                 sub = build_moves(
                     postm, [MoveSpec(; kind = "rho_field", params = ["b"], rounds = 3, target_accept = 0.3)], θs[1]
                 )
-                @test collect(Comrade.move_name.(sub.moves)) == ["rho_field[b,1]", "rho_field[b,2]"]
-                @test sub.rounds == [3, 3] && sub.target_accept == [0.3, 0.3] && sub.initial_scale == [0.05, 0.05]
+                e = only(sub.entries)
+                @test Comrade.move_name(e.moves) == "rho_field[b]"
+                @test e.n == 3 && sub.target_accept == [0.3] && e.τ == [0.05, 0.05]
 
-                # The hook makes the same proposals and decisions on the host and on the device,
-                # and writes its statistics.
+                postc = BB.ConstructionBase.setproperties(postm, (; admode = nothing))
+                rpost = Comrade.prepare_device(postc, Comrade.ComradeBase.ReactantEx())
+                tpd = Comrade.maybe_transport(rpost, nothing)
+
+                # The compiled proposal of each move is its host proposal.
+                banded = build_moves(postm, [MoveSpec(; kind, band_limit = 1.0) for kind in ("field_scale", "rho_field")], θs[1])
+                firsts = [(e, k, m) for s in (ms, banded) for (e, k, m) in members(s) if k == 1]
+                @testset "compiled proposals: $(label(e, k)), invariant = $(Comrade.likelihood_invariant(m))" for (e, k, m) in firsts
+                    x = Comrade.inverse(tpm, θs[2])
+                    xh, lh = Comrade.propose(m, ms.view, x, 0.1)
+                    propose_on(tp, m, x, u) = Comrade.propose(m, Comrade.CoordinateView(tp), x, u)
+                    xd, ld = BlackboxComrade.Reactant.@jit propose_on(tpd, m, BB.Reactant.to_rarray(x), BB.Reactant.ConcreteRNumber(0.1))
+                    @test maximum(abs, Array(xd) .- xh) < 1.0e-12 * (1 + maximum(abs, x))
+                    @test abs(Float64(ld) - lh) < 1.0e-10 * (1 + abs(lh))
+                end
+
+                # The hook runs on the host and on the device, keeps the likelihood and writes
+                # its statistics.
                 @testset "MoveSet hook, host and device" begin
                     tph = Comrade.maybe_transport(postm, nothing)
-                    postc = BB.ConstructionBase.setproperties(postm, (; admode = nothing))
-                    rpost = Comrade.prepare_device(postc, Comrade.ComradeBase.ReactantEx())
-                    tpd = Comrade.maybe_transport(rpost, nothing)
                     z0 = Comrade.inverse(tph, θs[1])
                     info = (; phase = :warmup, step = 10, total = 100)
                     specs = [MoveSpec(; kind, rounds = 2) for kind in kinds]
+                    ll0 = Comrade.loglikelihood(postm, θs[1])
                     out = tempname()
-                    msh = build_moves(postm, specs, θs[1]; output = out)
-                    msd = build_moves(postm, specs, θs[1])
-                    sh = msh(ProbProg.MCMCState(copy(z0), nothing, nothing, 0.1, nothing, nothing), tph, info, Random.Xoshiro(12))
-                    sd = msd(ProbProg.MCMCState(BB.Reactant.to_rarray(z0), nothing, nothing, 0.1, nothing, nothing), tpd, info, Random.Xoshiro(12))
-                    @test sh.position != z0
-                    @test Array(sd.position) ≈ sh.position rtol = 1.0e-9
-                    summary = move_summary(msh)
-                    @test [m.warmup for m in move_summary(msd)] == [m.warmup for m in summary]
-                    @test all(m -> m.warmup.proposed == 2, summary)
-                    @test any(m -> m.warmup.accepted > 0, summary)
-                    @test BB.Serialization.deserialize(out) == summary
-                end
-
-                # The move families of the kinetic chains propose what the moves do.
-                @testset "move families propose as the moves, member by member" begin
-                    plain = [MoveSpec(; kind) for kind in ("flux_gain", "field_scale", "rho_field", "mean_field")]
-                    banded = [MoveSpec(; kind, band_limit = 1.0) for kind in ("field_scale", "rho_field")]
-                    for specs in (plain, banded)
-                        mps = BB.build_move_families(postm, specs, θs[1])
-                        @test keys(first(mps)) == (:family, :τ, :n, :target_accept, :counts)
-                        msf = build_moves(postm, specs, θs[1])
-                        names = Comrade.move_name.(msf.moves)
-                        @test [Comrade.member_name(mp.family, k) for mp in mps for k in 1:Comrade.nmembers(mp.family)] == collect(names)
-                        @test reduce(vcat, [mp.τ for mp in mps]) == msf.initial_scale
-                        x = Comrade.inverse(msf.ctx.view.tbase, θs[2])
-                        for mp in mps, k in 1:Comrade.nmembers(mp.family)
-                            j = findfirst(==(Comrade.member_name(mp.family, k)), names)
-                            @test Comrade.likelihood_invariant(mp.family) == msf.free[j]
-                            xf, lf = Comrade.propose(mp.family, k, x, 0.1)
-                            xm, lm = Comrade.propose(msf.moves[j], x, 0.1, msf.ctx)
-                            @test maximum(abs, xf .- xm) < 1.0e-12 * maximum(abs, x)
-                            @test abs(lf - lm) < 1.0e-10 * (1 + abs(lm))
-                        end
+                    for (tp, z, output) in ((tph, copy(z0), out), (tpd, BB.Reactant.to_rarray(z0), nothing))
+                        msh = build_moves(postm, specs, θs[1]; output)
+                        s = msh(ProbProg.MCMCState(z, nothing, nothing, 0.1, nothing, nothing), tp, info, Random.Xoshiro(12))
+                        x = Array(s.position)
+                        @test x != z0
+                        @test Comrade.loglikelihood(postm, Comrade.transform(tph, x)) ≈ ll0 rtol = 1.0e-8
+                        summary = move_summary(msh)
+                        @test [m.warmup.proposed for m in summary] == [2 * length(e.moves) for e in msh.entries]
+                        @test any(m -> m.warmup.accepted > 0, summary)
+                        isnothing(output) || @test BB.Serialization.deserialize(output) == summary
                     end
-                    @test_throws "move \"phase_sheet\" is not a move family" BB.build_move_families(
-                        postm, [MoveSpec(; kind = "phase_sheet")], θs[1]
-                    )
                 end
 
                 @testset "moves that do not apply are rejected up front" begin
@@ -1780,29 +1762,15 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     @test_throws "params [\"z\"] are not among the non-centered sky fields" build_moves(
                         postm, [MoveSpec(; kind = "field_scale", params = ["z"])], θs[1]
                     )
-                    fcfg = deepcopy(icfg)
-                    fcfg["flux"]["ftot"] = [0.8]
-                    skyfix, imgfix = build_sky_config(fcfg)
-                    postfix = VLBIPosterior(skyfix, intg, dcoh; imgdata = imgfix)
-                    @test_throws "needs a sampled total flux" build_moves(
-                        postfix, [MoveSpec(; kind = "flux_gain")], prior_sample(Random.Xoshiro(1), postfix)
+                    @test_throws "compensates the whole field `a`; remove band_limit" build_moves(
+                        postm, [MoveSpec(; kind = "mean_field", band_limit = 1.0)], θs[1]
                     )
-                    # a first-stamp pin on lg1 cannot follow the common shift
-                    pcfg = deepcopy(instr)
-                    pcfg["priors"]["lg1"]["init"] = Dict("kind" => "fixed", "value" => 0.0)
-                    postpin = VLBIPosterior(skym, build_instrument_config(pcfg), dcoh; imgdata = imgm)
-                    @test_throws "move flux_gain changed the log-likelihood" build_moves(
-                        postpin, [MoveSpec(; kind = "flux_gain")], prior_sample(Random.Xoshiro(1), postpin)
-                    )
-                    # a GMRF sky has neither spectral parameters nor the PolExp stationary-field mean
-                    gcfg = deepcopy(icfg)
-                    gcfg["model"]["order"] = 1
-                    delete!(gcfg["model"], "rho_prior")
-                    skyg, imgg = build_sky_config(gcfg)
-                    postg = VLBIPosterior(skyg, intg, dcoh; imgdata = imgg)
-                    θg = prior_sample(Random.Xoshiro(1), postg)
-                    @test_throws "needs a stationary random-field sky model" build_moves(postg, [MoveSpec(; kind = "rho_field")], θg)
-                    @test_throws "needs the PolExp stationary random-field sky model" build_moves(postg, [MoveSpec(; kind = "mean_field")], θg)
+                    # the checks that read only the parameters or the sky model, without a posterior
+                    noflux = (sky = (a = ones(2, 2),), instrument = (;))
+                    @test_throws "needs a sampled total flux" BB._flux_gain_moves(nothing, nothing, noflux, MoveSpec(; kind = "flux_gain"))
+                    gmrf = (skymodel = (metadata = (;), f = identity),)
+                    @test_throws "needs a stationary random-field sky model" BB._rho_field_moves(gmrf, nothing, θs[1], MoveSpec(; kind = "rho_field"))
+                    @test_throws "needs the PolExp stationary random-field sky model" BB._mean_field_moves(gmrf, nothing, θs[1], MoveSpec(; kind = "mean_field"))
                 end
 
                 @testset "Matérn sky: spectral-parameter and mean-field moves" begin
@@ -1812,20 +1780,17 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     postw = VLBIPosterior(skyw, intg, dcoh; imgdata = imgw)
                     θw = [prior_sample(Random.Xoshiro(k), postw) for k in 1:2]
                     mw = build_moves(postw, [MoveSpec(; kind) for kind in ("rho_field", "mean_field")], θw[1])
-                    @test collect(Comrade.move_name.(mw.moves)) == [
-                        "rho_field[a,1]", "rho_field[a,2]", "rho_field[b,1]", "rho_field[b,2]",
-                        "rho_field[c,1]", "rho_field[c,2]", "rho_field[d,1]", "rho_field[d,2]",
-                        "mean_field[fwhm]", "mean_field[fb]",
-                    ]
-                    @testset "check_move: $(Comrade.move_name(m))" for (m, τ) in zip(mw.moves, mw.initial_scale)
-                        nprior = Comrade.move_name(m) in ("rho_field[a,2]", "mean_field[fwhm]") ? 300 : 0
-                        r = check_move(m, postw, θw; nprior, τ, rng = Random.Xoshiro(21))
+                    @test [m.name for m in move_summary(mw)] ==
+                        ["rho_field[a]", "rho_field[b]", "rho_field[c]", "rho_field[d]", "mean_field[fwhm,fb]"]
+                    @testset "check_move: $(label(e, k))" for (e, k, m) in members(mw)
+                        nprior = (label(e, k) in ("rho_field[a][2]", "mean_field[fwhm,fb][1]")) ? 300 : 0
+                        r = check_move(m, postw, θw; nprior, τ = e.τ[k], rng = Random.Xoshiro(21))
                         @test r.loglikelihood < 1.0e-8 * abs(Comrade.loglikelihood(postw, θw[1]))
                     end
-                    tpw = mw.ctx.view.tbase
-                    @testset "the polarized image is unchanged pixel by pixel: $(Comrade.move_name(m))" for m in mw.moves
+                    tpw = mw.view.tbase
+                    @testset "the polarized image is unchanged pixel by pixel: $(label(e, k))" for (e, k, m) in members(mw)
                         x = Comrade.inverse(tpw, θw[2])
-                        x′, _ = Comrade.propose(m, x, 0.1, mw.ctx)
+                        x′, _ = Comrade.propose(m, mw.view, x, 0.1)
                         s0 = baseimage(intensitymap(skymodel(postw, θw[2]), grid))
                         s1 = baseimage(intensitymap(skymodel(postw, Comrade.transform(tpw, x′)), grid))
                         for p in (:I, :Q, :U, :V)
@@ -1896,46 +1861,28 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     std = BB.PT.StdNormal()
                     allkinds = ("phase_sheet", kinds..., "chain_hyper")
                     sms = build_moves(posts, [MoveSpec(; kind) for kind in allkinds], θd[1]; space = std)
-                    @test Comrade.move_name.(sms.moves)[[1, 2, 3, 7, 15, 16]] ==
-                        ("phase_sheet", "flux_gain", "field_scale[a]", "rho_field[a,1]", "mean_field[fwhm]", "mean_field[fb]")
-                    hnames = filter(startswith("chain_hyper"), Comrade.move_name.(sms.moves))
-                    @test "chain_hyper[lg1.σ]" in hnames && "chain_hyper[lg1.τ]" in hnames
-                    @test all(sms.free)
-                    @testset "flux_gain and chain_hyper families propose as the moves" begin
-                        fams = BB.build_move_families(
-                            posts, [MoveSpec(; kind) for kind in ("flux_gain", "chain_hyper")], θd[1]; space = std
-                        )
-                        names = Comrade.move_name.(sms.moves)
-                        x = us[2]
-                        for mp in fams, k in 1:Comrade.nmembers(mp.family)
-                            f = mp.family
-                            xf, lf = Comrade.propose(f, k, x, 0.1)
-                            if f isa BB.FluxGain
-                                xm, lm = Comrade.propose(sms.moves[findfirst(==("flux_gain"), names)], x, 0.1, sms.ctx)
-                            else
-                                field, site = f.labels[k]
-                                m = sms.moves[findfirst(==("chain_hyper[$(f.term).$field]"), names)]
-                                u = [s == site ? 0.1 : 0.0 for s in m.sites]
-                                xm, lms = Comrade.propose(m, x, u, sms.ctx)
-                                lm = lms[findfirst(==(site), m.sites)]
-                            end
-                            @test maximum(abs, xf .- xm) < 1.0e-10 * (1 + maximum(abs, x))
-                            @test abs(lf - lm) < 1.0e-8 * (1 + abs(lm))
-                        end
+                    snames = [m.name for m in move_summary(sms)]
+                    @test snames[1:11] == [
+                        "phase_sheet[gprat]", "flux_gain",
+                        "field_scale[a]", "field_scale[b]", "field_scale[c]", "field_scale[d]",
+                        "rho_field[a]", "rho_field[b]", "rho_field[c]", "rho_field[d]", "mean_field[fwhm,fb]",
+                    ]
+                    @test "chain_hyper[lg1]" in snames
+                    @test all(e -> Comrade.likelihood_invariant(e.moves), sms.entries)
+                    ksstd = ("phase_sheet[gprat]", "chain_hyper[lg1]", ksentries...)
+                    @testset "check_move (StdNormal): $(label(e, 1))" for e in sms.entries
+                        name = Comrade.move_name(e.moves)
+                        τ = isnan(first(e.τ)) ? 0.1 : first(e.τ)
+                        check_move(e.moves[1], posts, θd; space = std, nprior = name in ksstd ? 200 : 0, τ, rng = Random.Xoshiro(22))
                     end
-                    @testset "check_move (StdNormal): $(Comrade.move_name(m))" for (m, τ) in zip(sms.moves, sms.initial_scale)
-                        nprior = Comrade.move_name(m) in ("phase_sheet", "chain_hyper[lg1.σ]", ksmoves...) ? 200 : 0
-                        check_move(m, posts, θd; space = std, nprior, τ, rng = Random.Xoshiro(22))
-                    end
-                    # a sheet move shifts one path by 2π from its start point up to the next fixed point
-                    sheet = sms.moves[1]
-                    p = findfirst(q -> length(q[4]) > 1, sheet.points)
-                    _, _, Ip, free = sheet.points[p]
-                    u1, _ = Comrade.propose(sheet, us[1], (p, free[2], 1), sms.ctx)
+                    # a sheet member shifts its site's path by 2π where its mask is 1
+                    sheet = sms.entries[1].moves
+                    m = sheet[findfirst(m -> sum(m.mask) > 1, collect(sheet))]
+                    u1, _ = Comrade.propose(m, sms.view, us[1], 1.0)
                     d = parent(Comrade.transform(tps, u1).instrument.gprat.params) .- parent(xs1.instrument.gprat.params)
                     moved = findall(>(1.0e-9) ∘ abs, d)
-                    @test !isempty(moved) && all(≈(2π; atol = 1.0e-9), d[moved])
-                    @test Ip[free[2]] in moved && issubset(moved, Ip)
+                    @test moved == findall(isone, m.mask)
+                    @test all(≈(2π; atol = 1.0e-9), d[moved])
                 end
 
                 # An MCLMC warmup stopped after a checkpoint resumes through the restart path

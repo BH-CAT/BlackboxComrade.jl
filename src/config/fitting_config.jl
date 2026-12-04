@@ -28,7 +28,7 @@ const MOVE_KINDS = ("flux_gain", "field_scale", "rho_field", "mean_field", "phas
 
 One `[[sampler.moves]]` table of the fitting config: the move `kind` (one of
 `$(MOVE_KINDS)`), the parameters it acts on (`params`, `nothing` for all that apply), the
-proposals per call (`rounds`), the warmup acceptance target, and the initial step scale of a
+sweeps per call (`rounds`; a sweep steps each move of the kind once), the warmup acceptance target, and the initial step scale of a
 random-walk move (`nothing` for the kind's default). See [`build_moves`](@ref).
 """
 Base.@kwdef struct MoveSpec
@@ -215,7 +215,7 @@ chunks (see [`build_moves`](@ref)), each table one move kind:
 [[sampler.moves]]
 kind = "mean_field"
 params = ["fwhm"]     # optional: a subset of the parameters the kind acts on
-rounds = 10           # optional: proposals of each move per call (default 1)
+rounds = 10           # optional: sweeps over the kind's moves per call (default 1)
 target_accept = 0.45  # optional: warmup acceptance target (default 0.45)
 initial_scale = 0.01  # optional: initial random-walk step scale (default per kind)
 band_limit = 3.0      # optional, field_scale and rho_field only (default inf), see below
@@ -239,9 +239,7 @@ The kinds, all of which leave the likelihood unchanged unless `band_limit` is fi
     (`params`: chain terms; no `initial_scale`); `"stdnormal"` space only;
   - `"chain_hyper"`: each fitted hyperparameter field (`σ`, `τ`, `D`) of a Gauss–Markov
     instrument chain against the chain's whitened innovations, with the chain values fixed;
-    one move per term and field, which steps every site's hyperparameter and accepts each
-    site on its own, so a round is one sweep over the sites (`params`: chain terms);
-    `"stdnormal"` space only.
+    one move per term, field and site (`params`: chain terms); `"stdnormal"` space only.
 
 A kind may appear more than once only with disjoint `params`. Moves run with the Reactant
 NUTS, MCLMC and WALNUTS samplers (`use_reactant = true`), not with the CPU NUTS sampler.
