@@ -395,72 +395,15 @@ function build_moves(post::VLBIPosterior, specs, θ0; space = nothing, output = 
 end
 
 """
-    family_summary(mps) -> Vector{NamedTuple}
+    restore_move_state!(moves, state)
 
-The statistics of each member of the move families of the `Comrade.move_params` `mps`: its
-`name`, step scale `τ`, and the `proposed` and `accepted` counts in `warmup` and `sampling`.
+Set the `Comrade.MoveSet` `moves` to the `Comrade.move_state` `state` of a warmup checkpoint;
+`nothing` stands for a run, or a checkpoint, without moves. Throws, before changing `moves`,
+if only one of them has moves or if they hold different moves.
 """
-family_summary(mps) = [
-    (;
-        name = Comrade.member_name(mp.family, k), τ = mp.τ[k],
-        warmup = (proposed = mp.counts.warmup.proposed[k], accepted = mp.counts.warmup.accepted[k]),
-        sampling = (proposed = mp.counts.sampling.proposed[k], accepted = mp.counts.sampling.accepted[k]),
-    )
-        for mp in mps for k in 1:Comrade.nmembers(mp.family)
-]
-
-_family_names(mps) = [Comrade.member_name(mp.family, k) for mp in mps for k in 1:Comrade.nmembers(mp.family)]
-
-"""
-    move_state(mps)
-
-The state that the runs of the move families of the `Comrade.move_params` `mps` change: the
-names of their members, and the step scales and counts of each. [`restore_moves!`](@ref)
-sets it back.
-"""
-move_state(mps::Tuple) = (;
-    names = _family_names(mps), τ = [copy(mp.τ) for mp in mps], counts = [deepcopy(mp.counts) for mp in mps],
-)
-
-"""
-    check_move_state(mps, state)
-
-Throws unless [`restore_moves!`](@ref) can set the move families `mps` to the
-[`move_state`](@ref) `state`: both are `nothing`, or `state` holds families with members of
-the same names.
-"""
-function check_move_state(::Nothing, state)
-    isnothing(state) || error("the warmup checkpoint holds the state of moves; this run has none")
-    return nothing
-end
-
-function check_move_state(mps::Tuple, state)
-    isnothing(state) && error("the warmup checkpoint holds no moves; this run has moves")
-    names = _family_names(mps)
-    saved = hasproperty(state, :names) ? state.names : "of another version of BlackboxComrade"
-    isequal(saved, names) || error("the warmup checkpoint holds the moves $saved; this run has $names")
-    return nothing
-end
-
-"""
-    restore_moves!(mps, state)
-
-The move families `mps` with the step scales and counts of the [`move_state`](@ref) `state`:
-nothing for no moves, which must have no state. It throws before changing `mps` unless
-`check_move_state(mps, state)` passes.
-"""
-function restore_moves!(::Nothing, state)
-    check_move_state(nothing, state)
-    return nothing
-end
-
-function restore_moves!(mps::Tuple, state)
-    check_move_state(mps, state)
-    for (mp, τ, counts) in zip(mps, state.τ, state.counts)
-        copyto!(mp.τ, τ)
-        for phase in (:warmup, :sampling), c in (:proposed, :accepted)
-            copyto!(mp.counts[phase][c], counts[phase][c])
-        end
-    end
-    return mps
-end
+restore_move_state!(::Nothing, ::Nothing) = nothing
+restore_move_state!(::Nothing, state) =
+    error("the warmup checkpoint holds the state of moves; this run has none")
+restore_move_state!(::Comrade.MoveSet, ::Nothing) =
+    error("the warmup checkpoint holds no moves; this run has moves")
+restore_move_state!(ms::Comrade.MoveSet, state) = Comrade.restore_moves!(ms, state)

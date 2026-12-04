@@ -1027,10 +1027,8 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
         @test_throws "it was written by another version of BlackboxComrade" BB.check_warmup_checkpoint(
             (; settings = (; d = 3)), "c.jls", (; d = 3, chains = 2)
         )
-        @test BB.restore_moves!(nothing, nothing) === nothing
-        @test_throws "the warmup checkpoint holds the state of moves; this run has none" BB.restore_moves!(nothing, (;))
-        @test_throws "the warmup checkpoint holds the state of moves; this run has none" BB.check_move_state(nothing, (;))
-        @test BB.check_move_state(nothing, nothing) === nothing
+        @test BB.restore_move_state!(nothing, nothing) === nothing
+        @test_throws "the warmup checkpoint holds the state of moves; this run has none" BB.restore_move_state!(nothing, (;))
 
         # The digests of the input files, and a checkpoint resumes only with the same ones.
         dir = mktempdir()
@@ -1509,11 +1507,12 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
         end
     end
 
-    # Integration smoke test — runs only if the workshop test data is present.
-    datafile = "/home/ptiede/Harvard University Dropbox/Paul Tiede/CHWorkshop/data/3809/hops_3809_M87.apriori.uvfits"
-    arrayfile = "/home/ptiede/Harvard University Dropbox/Paul Tiede/CHWorkshop/data/array.txt"
+    # Synthetic polarized data shipped with Comrade: a Gaussian with gains, leakage and field
+    # rotation, 7 sites over 24 hours.
+    datafile = joinpath(pkgdir(Comrade), "examples", "Data", "polarized_gaussian_all_corruptions.uvfits")
+    arrayfile = joinpath(pkgdir(Comrade), "examples", "Data", "array.txt")
     @testset "integration: posterior + tiny optimize" begin
-        if isfile(datafile) && isfile(arrayfile)
+        begin
             dcfg = Dict{String, Any}(
                 "paths" => Dict{String, Any}("file" => datafile, "array" => arrayfile, "path_mode" => "cwd"),
                 "data" => Dict{String, Any}("format" => "uvfits", "ferr" => 0.01),
@@ -1655,7 +1654,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     gauge = "phase"
                     [priors.gprat]
                     kind = "gaussmarkov"
-                    seg = "scan"
+                    seg = "integ"
                     init = { kind = "fixed", value = 0.0 }
                     process = { kind = "WrappedOrnsteinUhlenbeck", sigma = { dist = "Exponential", args = [0.3], lower = 0.05 }, tau = { dist = "InverseGamma", args = [2.0, 24.0], upper = 48.0 } }
                     [priors."gpratμ"]
@@ -1819,11 +1818,11 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                         "tau" => Dict("dist" => "LogNormal", "args" => [2.66, 0.764], "upper" => 48.0),
                     )
                     bm = Dict(
-                        "kind" => "gaussmarkov", "seg" => "scan", "centered" => false,
+                        "kind" => "gaussmarkov", "seg" => "integ", "centered" => false,
                         "init" => Dict("kind" => "fixed", "value" => 0.0),
                         "process" => Dict("kind" => "bm", "D" => Dict("dist" => "Exponential", "args" => [1.0])),
                     )
-                    gprat["overrides"] = Dict("SW" => bm, "AA" => deepcopy(bm))
+                    gprat["overrides"] = Dict("SM" => bm, "AA" => deepcopy(bm))
                     posts = VLBIPosterior(skym, build_instrument_config(icfg_std), dcoh; imgdata = imgm)
 
                     tps = BB.stdnormal_posterior(posts)
@@ -1885,13 +1884,48 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     @test all(≈(2π; atol = 1.0e-9), d[moved])
                 end
 
+                # The compiled moves of every chain take the host steps of the same draws.
+                @testset "compiled moves of every chain match host sweeps" begin
+                    BB.Reactant.set_default_backend("cpu")
+                    KS = BB.KineticSamplers
+                    kms = build_moves(
+                        postm, [
+                            MoveSpec(; kind = "rho_field", params = ["a"], rounds = 2),
+                            MoveSpec(; kind = "field_scale", params = ["a"]),
+                        ], θs[1]
+                    )
+                    tdev = Comrade.maybe_transport(Comrade.prepare_device(BB.ConstructionBase.setproperties(postm, (; admode = nothing)), Comrade.ComradeBase.ReactantEx()), nothing)
+                    target = KS.Target(BB.LatentTarget(tdev, dimension(tpm)); backend = BB.ADTypes.AutoReactant())
+                    Θ0 = reduce(hcat, [Comrade.inverse(tpm, θ) for θ in θs])
+                    rngs = KS.backend_rngs(BB.ADTypes.AutoReactant(), [Random.Xoshiro(k) for k in 1:2])
+                    chains = KS.init_chains(rngs, target, KS.MCLMC(), Θ0)
+                    start = Array(chains.state.θ)
+                    seeds = [BB.Reactant.ReactantRNG(BB.Reactant.to_rarray(Array(r.seed)), r.algorithm) for r in rngs]
+                    entries = kms.entries
+                    draw(rs, τ) = map(rs) do r
+                        map(entries, τ) do e, τe
+                            Comrade.step_draws(e.moves, r, τe, e.nmax)
+                        end
+                    end
+                    draws = BlackboxComrade.Reactant.@jit draw(seeds, map(e -> BB.Reactant.to_rarray(e.τ), entries))
+                    BB.run_moves!(BB.DeviceMoves(target.ℓ, kms), rngs, chains; adapt = false)
+                    for k in 1:2
+                        x = foldl(zip(kms.entries, draws[k]); init = start[:, k]) do x, (e, (steps, logu))
+                            first(Comrade.run_sweeps(tpm, e.moves, x, Array(steps), Array(logu), e.n))
+                        end
+                        @test Array(chains.state.θ)[:, k] ≈ x rtol = 1.0e-8
+                        @test Array(chains.state.logp)[k] ≈ Comrade.logdensityof(tpm, x) rtol = 1.0e-6
+                    end
+                    @test [s.sampling.proposed for s in move_summary(kms)] == [2 * 2 * 2, 2]
+                end
+
                 # An MCLMC warmup stopped after a checkpoint resumes through the restart path
                 # and gives the run that was not stopped: the same warmup, moves and draws.
                 @testset "MCLMC warmup resumes from its checkpoint" begin
                     BB.Reactant.set_default_backend("cpu")
                     strategy = FittingStrategy(;
                         algorithm = "mclmc", use_reactant = true, step_size = nothing, chains = 2, nadapt = 2000,
-                        chunk_size = 10, final = 100, nsample = 4, window_iterations = 1,
+                        chunk_size = 10, final = 100, nsample = 4, window_iterations = 1, bias_steps = 0,
                         stiff_directions = 2, stiff_draws = 2, checkpoint_minutes = 1.0e-9,
                         moves = [MoveSpec(; kind = "field_scale", params = ["a"])]
                     )
@@ -1961,8 +1995,6 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     @test moves(out) == moves(full)
                 end
             end
-        else
-            @test_skip "test data not found at $datafile"
         end
     end
 end
