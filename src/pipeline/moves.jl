@@ -161,8 +161,8 @@ function _scalar_coordinate(view, o)
     return first(r)
 end
 
-# `x` with `u` added to the latent coordinate `i`.
-_shifted(x, i, u) = Comrade._with_coordinate(x, i, Comrade._rget(x, i) + u)
+# `y` with `u` added to its coordinate `i`.
+_shifted(y, i, u) = Comrade._with_coordinate(y, i, Comrade._rget(y, i) + u)
 
 # The squared wavenumbers, cell area over 2π and spectrum type of the stationary random-field
 # sky of the posterior `view` reads.
@@ -171,6 +171,9 @@ function _spectrum_grid(view)
     k2, dk = _plan_wavenumbers(base.plan)
     return k2, dk, base.ps
 end
+
+# The position of the scalar parameter `o` within the latent coordinates of `block`.
+_index_in(view, o, block) = _scalar_coordinate(view, o) - first(Comrade.coords(view, block)) + 1
 
 """
     FieldScaleMove(scale, field, mask, invariant) <: Comrade.AbstractMove
@@ -193,77 +196,88 @@ Comrade.step_distribution(::FieldScaleMove) = Comrade.NormalStep()
 Comrade.likelihood_invariant(m::FieldScaleMove) = m.invariant
 Comrade.move_name(m::FieldScaleMove) = "field_scale[$(_param_name(m.field))]"
 
-function Comrade.propose(m::FieldScaleMove, view::Comrade.CoordinateView, x, u)
-    x′ = _shifted(x, first(Comrade.coords(view, m.scale)), u)
-    logratio = log(Comrade.value(view, x, m.scale) / Comrade.value(view, x′, m.scale))
-    r = Comrade.coords(view, m.field)
-    x′[r] = x[r] .* exp.(m.mask .* logratio)
-    return x′, sum(m.mask) * logratio
+function Comrade.propose(m::FieldScaleMove, (scale, field), read, u)
+    y = Comrade.latent(scale)
+    y′ = _shifted(y, firstindex(y), u)
+    logratio = log(Comrade.value(scale) / Comrade.value(scale, y′))
+    return (y′, Comrade.latent(field) .* exp.(m.mask .* logratio)), sum(m.mask) * logratio
 end
 
 """
-    RhoFieldMove(spectrum, field, index, mask, invariant) <: Comrade.AbstractMove
+    RhoFieldMove(spectrum, field, index, mask, invariant, k2, dk, ps) <: Comrade.AbstractMove
 
 The `"rho_field"` move of the spectral parameter `ρₙ`, `n = index`, of the stationary random
 field `field` with spectral parameters `spectrum` (optics): a Markov RF correlation length,
-or the Matérn outer scale `ℓ = ρ₁` or slope `α = ρ₂`. The latent coordinate of `ρₙ` moves by
-the step `u`, and each white coefficient where the 0/1 vector `mask` is 1 is multiplied by
+or the Matérn outer scale `ℓ = ρ₁` or slope `α = ρ₂`; `k2`, `dk` and `ps` are the squared
+wavenumbers, cell area over 2π and spectrum type of the field's plan. The latent coordinate of
+`ρₙ` moves by the step `u`, and each white coefficient where the 0/1 vector `mask` is 1 is
+multiplied by
 `A_k(ρ) rtnrm(ρ) / (A_k(ρ′) rtnrm(ρ′))`, the ratio of the factors `genfield` applies to it;
 `log|det ∂x′/∂x|` is the sum of the logs of these ratios. With every coefficient compensated
 (`invariant`) the field, and so the likelihood, is unchanged.
 """
-struct RhoFieldMove{R, F, I, M <: AbstractVector} <: Comrade.AbstractMove
+struct RhoFieldMove{R, F, I, M <: AbstractVector, K <: AbstractMatrix, D, P} <: Comrade.AbstractMove
     spectrum::R
     field::F
     index::I
     mask::M
     invariant::Bool
+    k2::K
+    dk::D
+    ps::P
 end
 
 Comrade.step_distribution(::RhoFieldMove) = Comrade.NormalStep()
 Comrade.likelihood_invariant(m::RhoFieldMove) = m.invariant
 Comrade.move_name(m::RhoFieldMove) = "rho_field[$(_param_name(m.field)),$(m.index)]"
 
-function Comrade.propose(m::RhoFieldMove, view::Comrade.CoordinateView, x, u)
-    x′ = _shifted(x, first(Comrade.coords(view, m.spectrum)) + m.index - 1, u)
-    k2, dk, ps = _spectrum_grid(view)
-    la(y) = vec(_log_amplitude(ps, Tuple(Comrade.value(view, y, m.spectrum)), k2, dk))
-    dla = m.mask .* (la(x) .- la(x′))
-    r = Comrade.coords(view, m.field)
-    x′[r] = x[r] .* exp.(dla)
-    return x′, sum(dla)
+function Comrade.propose(m::RhoFieldMove, (spectrum, field), read, u)
+    y = Comrade.latent(spectrum)
+    y′ = _shifted(y, m.index, u)
+    la(y) = vec(_log_amplitude(m.ps, Tuple(Comrade.value(spectrum, y)), m.k2, m.dk))
+    dla = m.mask .* (la(y) .- la(y′))
+    return (y′, Comrade.latent(field) .* exp.(dla)), sum(dla)
 end
 
 """
-    MeanFieldMove(index) <: Comrade.AbstractMove
+    MeanFieldMove(index, mean, field, meanmodel, grid, k2, dk, ps) <: Comrade.AbstractMove
 
 The `"mean_field"` move of the mean-model parameter at latent coordinate `index` of the
-PolExp stationary random-field sky: the coordinate moves by the step `u`, changing the mean
+mean-model parameters `mean` (an optic), of the PolExp stationary random-field sky with
+log-intensity white coefficients `field` (an optic), mean model `meanmodel` on the image grid
+`grid`, and the plan's squared wavenumbers `k2`, cell area over 2π `dk` and spectrum type
+`ps`. It reads `sky.σa` and `sky.ρa`. The coordinate moves by the step `u`, changing the mean
 image `m → m′`, and the white coefficients of the log-intensity field `a` move by the inverse
 of the linear map from coefficients to `σa · δa`, applied to `log m − log m′`. Then
 `m′ exp(σa δa′) = m exp(σa δa)` pixel by pixel, so Stokes I, Q, U and V, and with them the
 likelihood, are unchanged. The coefficient shift does not depend on the coefficients, so
 `log|det ∂x′/∂x| = 0`.
 """
-struct MeanFieldMove{I} <: Comrade.AbstractMove
+struct MeanFieldMove{I, M, F, MM, G, K <: AbstractMatrix, D, P} <: Comrade.AbstractMove
     index::I
+    mean::M
+    field::F
+    meanmodel::MM
+    grid::G
+    k2::K
+    dk::D
+    ps::P
 end
 
 Comrade.step_distribution(::MeanFieldMove) = Comrade.NormalStep()
 Comrade.likelihood_invariant(::MeanFieldMove) = true
 Comrade.move_name(::MeanFieldMove) = "mean_field"
 
-function Comrade.propose(m::MeanFieldMove, view::Comrade.CoordinateView, x, u)
-    x′ = _shifted(x, m.index, u)
-    md = _sky_metadata(view.tbase.lpost)
-    logmean(y) = log.(baseimage(make_mean(md.meanmodel, md.grid, Comrade.value(view, y, @optic(_.sky.mean)))))
-    k2, dk, ps = _spectrum_grid(view)
-    σ = Comrade.value(view, x, @optic(_.sky.σa))
-    la = _log_amplitude(ps, Tuple(Comrade.value(view, x, @optic(_.sky.ρa))), k2, dk)
-    Δ = _hartley((logmean(x) .- logmean(x′)) ./ σ) .* exp.(.-la) ./ sqrt(length(la))
-    r = Comrade.coords(view, @optic(_.sky.a))
-    x′[r] = x[r] .+ vec(Δ)
-    return x′, zero(eltype(x))
+Comrade.updates(m::MeanFieldMove) = (m.mean, m.field)
+Comrade.reads(::MeanFieldMove) = (@optic(_.sky.σa), @optic(_.sky.ρa))
+
+function Comrade.propose(m::MeanFieldMove, (mean, field), (σa, ρa), u)
+    y = Comrade.latent(mean)
+    y′ = _shifted(y, m.index, u)
+    logmean(y) = log.(baseimage(make_mean(m.meanmodel, m.grid, Comrade.value(mean, y))))
+    la = _log_amplitude(m.ps, Tuple(Comrade.value(ρa)), m.k2, m.dk)
+    Δ = _hartley((logmean(y) .- logmean(y′)) ./ Comrade.value(σa)) .* exp.(.-la) ./ sqrt(length(la))
+    return (y′, Comrade.latent(field) .+ vec(Δ)), zero(eltype(y))
 end
 
 # --- builders by kind ---------------------------------------------------------------------
@@ -297,7 +311,8 @@ function _rho_field_moves(post, view, θ, spec)
             error("the spectral parameters ρ$f do not have one latent coordinate each")
         field = _white_field(view, f)
         mask = vec(_band_mask(post, θ, f, spec.band_limit, spec.kind))
-        moves = [RhoFieldMove(spectrum, field, n, mask, isinf(spec.band_limit)) for n in 1:nterms]
+        k2, dk, ps = _spectrum_grid(view)
+        moves = [RhoFieldMove(spectrum, field, n, mask, isinf(spec.band_limit), k2, dk, ps) for n in 1:nterms]
         (Comrade.StackedMove(moves; name = "rho_field[$f]"), something(spec.initial_scale, 0.05))
     end
 end
@@ -308,8 +323,14 @@ function _mean_field_moves(post, view, θ, spec)
         error("move \"mean_field\" compensates the whole field `a`; remove band_limit")
     params = _mean_field_params(post, θ, spec)
     _srf_base(post, spec.kind)
-    _white_field(view, :a)
-    moves = [MeanFieldMove(_scalar_coordinate(view, PropertyLens{p}() ∘ _sky_param(:mean))) for p in params]
+    field = _white_field(view, :a)
+    mean = _sky_param(:mean)
+    md = _sky_metadata(post)
+    k2, dk, ps = _spectrum_grid(view)
+    moves = [
+        MeanFieldMove(_index_in(view, PropertyLens{p}() ∘ mean, mean), mean, field, md.meanmodel, md.grid, k2, dk, ps)
+            for p in params
+    ]
     return [(Comrade.StackedMove(moves; name = "mean_field[$(join(params, ","))]"), something(spec.initial_scale, 0.01))]
 end
 

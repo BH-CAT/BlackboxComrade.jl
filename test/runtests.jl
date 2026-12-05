@@ -1613,9 +1613,14 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
             @testset "symmetry moves" begin
                 BB = BlackboxComrade
                 ProbProg = BB.Reactant.ProbProg
+                # A small posterior: all 7 sites over 16 of the 49 time stamps, on an 8×8 grid
+                # whose pixels keep the log-normal ρ prior's medians inside its bounds.
+                dmove = apply_flagtable(dcoh, parse_flagtable(Dict{String, Any}("drop_tranges" => [[-1.0, 12.8], [18.2, 25.0]])))
                 icfg = exconfig("image.toml")
-                icfg["grid"]["nx"] = 16
-                icfg["grid"]["ny"] = 16
+                icfg["grid"]["fovx"] = 100.0
+                icfg["grid"]["fovy"] = 100.0
+                icfg["grid"]["nx"] = 8
+                icfg["grid"]["ny"] = 8
                 icfg["model"]["order"] = -2
                 icfg["model"]["rho_prior"] = "lognormal"
                 icfg["mean"] = Dict{String, Any}("type" => "GaussBkgd", "fwhm_beams" => 2.0)
@@ -1654,7 +1659,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     gauge = "phase"
                     [priors.gprat]
                     kind = "gaussmarkov"
-                    seg = "integ"
+                    seg = "scan"
                     init = { kind = "fixed", value = 0.0 }
                     process = { kind = "WrappedOrnsteinUhlenbeck", sigma = { dist = "Exponential", args = [0.3], lower = 0.05 }, tau = { dist = "InverseGamma", args = [2.0, 24.0], upper = 48.0 } }
                     [priors."gpratμ"]
@@ -1675,7 +1680,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     """
                 )
                 intg = build_instrument_config(instr)
-                postm = VLBIPosterior(skym, intg, dcoh; imgdata = imgm)
+                postm = VLBIPosterior(skym, intg, dmove; imgdata = imgm)
                 tpm = asflat(postm)
                 grid = postm.skymodel.grid
                 θs = [prior_sample(Random.Xoshiro(k), postm) for k in 1:2]
@@ -1704,7 +1709,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
 
                 @testset "the polarized image is unchanged pixel by pixel: $(label(e, k))" for (e, k, m) in members(ms)[2:end]
                     x = Comrade.inverse(tpm, θs[2])
-                    x′, _ = Comrade.propose(m, ms.view, x, 0.1)
+                    x′, _ = Comrade.propose_point(m, e.blocks, x, 0.1)
                     s0, s1 = stokesmap(θs[2]), stokesmap(Comrade.transform(tpm, x′))
                     for p in (:I, :Q, :U, :V)
                         @test rel(stokes(s1, p), stokes(s0, p)) < 1.0e-10
@@ -1727,9 +1732,9 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                 firsts = [(e, k, m) for s in (ms, banded) for (e, k, m) in members(s) if k == 1]
                 @testset "compiled proposals: $(label(e, k)), invariant = $(Comrade.likelihood_invariant(m))" for (e, k, m) in firsts
                     x = Comrade.inverse(tpm, θs[2])
-                    xh, lh = Comrade.propose(m, ms.view, x, 0.1)
-                    propose_on(tp, m, x, u) = Comrade.propose(m, Comrade.CoordinateView(tp), x, u)
-                    xd, ld = BlackboxComrade.Reactant.@jit propose_on(tpd, m, BB.Reactant.to_rarray(x), BB.Reactant.ConcreteRNumber(0.1))
+                    xh, lh = Comrade.propose_point(m, e.blocks, x, 0.1)
+                    md = Comrade.prepare_device(m, Comrade.ComradeBase.ReactantEx())
+                    xd, ld = BlackboxComrade.Reactant.@jit Comrade.propose_point(md, e.blocks, BB.Reactant.to_rarray(x), BB.Reactant.ConcreteRNumber(0.1))
                     @test maximum(abs, Array(xd) .- xh) < 1.0e-12 * (1 + maximum(abs, x))
                     @test abs(Float64(ld) - lh) < 1.0e-10 * (1 + abs(lh))
                 end
@@ -1776,7 +1781,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     mcfg = deepcopy(icfg)
                     mcfg["model"]["order"] = 0
                     skyw, imgw = build_sky_config(mcfg)
-                    postw = VLBIPosterior(skyw, intg, dcoh; imgdata = imgw)
+                    postw = VLBIPosterior(skyw, intg, dmove; imgdata = imgw)
                     θw = [prior_sample(Random.Xoshiro(k), postw) for k in 1:2]
                     mw = build_moves(postw, [MoveSpec(; kind) for kind in ("rho_field", "mean_field")], θw[1])
                     @test [m.name for m in move_summary(mw)] ==
@@ -1789,7 +1794,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     tpw = mw.view.tbase
                     @testset "the polarized image is unchanged pixel by pixel: $(label(e, k))" for (e, k, m) in members(mw)
                         x = Comrade.inverse(tpw, θw[2])
-                        x′, _ = Comrade.propose(m, mw.view, x, 0.1)
+                        x′, _ = Comrade.propose_point(m, e.blocks, x, 0.1)
                         s0 = baseimage(intensitymap(skymodel(postw, θw[2]), grid))
                         s1 = baseimage(intensitymap(skymodel(postw, Comrade.transform(tpw, x′)), grid))
                         for p in (:I, :Q, :U, :V)
@@ -1818,12 +1823,12 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                         "tau" => Dict("dist" => "LogNormal", "args" => [2.66, 0.764], "upper" => 48.0),
                     )
                     bm = Dict(
-                        "kind" => "gaussmarkov", "seg" => "integ", "centered" => false,
+                        "kind" => "gaussmarkov", "seg" => "scan", "centered" => false,
                         "init" => Dict("kind" => "fixed", "value" => 0.0),
                         "process" => Dict("kind" => "bm", "D" => Dict("dist" => "Exponential", "args" => [1.0])),
                     )
                     gprat["overrides"] = Dict("SM" => bm, "AA" => deepcopy(bm))
-                    posts = VLBIPosterior(skym, build_instrument_config(icfg_std), dcoh; imgdata = imgm)
+                    posts = VLBIPosterior(skym, build_instrument_config(icfg_std), dmove; imgdata = imgm)
 
                     tps = BB.stdnormal_posterior(posts)
                     n = dimension(tps)
@@ -1877,7 +1882,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     # a sheet member shifts its site's path by 2π where its mask is 1
                     sheet = sms.entries[1].moves
                     m = sheet[findfirst(m -> sum(m.mask) > 1, collect(sheet))]
-                    u1, _ = Comrade.propose(m, sms.view, us[1], 1.0)
+                    u1, _ = Comrade.propose_point(m, sms.entries[1].blocks, us[1], 1.0)
                     d = parent(Comrade.transform(tps, u1).instrument.gprat.params) .- parent(xs1.instrument.gprat.params)
                     moved = findall(>(1.0e-9) ∘ abs, d)
                     @test moved == findall(isone, m.mask)
@@ -1911,7 +1916,7 @@ Base.CoreLogging.handle_message(logger::StopAtMessage, level, message, args...; 
                     BB.run_moves!(BB.DeviceMoves(target.ℓ, kms), rngs, chains; adapt = false)
                     for k in 1:2
                         x = foldl(zip(kms.entries, draws[k]); init = start[:, k]) do x, (e, (steps, logu))
-                            first(Comrade.run_sweeps(tpm, e.moves, x, Array(steps), Array(logu), e.n))
+                            first(Comrade.run_sweeps(tpm, e.moves, e.blocks, x, Array(steps), Array(logu), e.n))
                         end
                         @test Array(chains.state.θ)[:, k] ≈ x rtol = 1.0e-8
                         @test Array(chains.state.logp)[k] ≈ Comrade.logdensityof(tpm, x) rtol = 1.0e-6

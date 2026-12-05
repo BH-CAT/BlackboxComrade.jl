@@ -99,7 +99,7 @@ function run_moves!(moves::DeviceMoves, rngs, chains; adapt::Bool)
     τ = map(e -> Reactant.to_rarray(e.τ), entries)
     t0 = time()
     if isnothing(moves.program)
-        t = @elapsed moves.program = _compile_moves(moves.ℓ, entries, (rngs, chains, τ))
+        t = @elapsed moves.program = _compile_moves(moves.ℓ, map(_device_entry, entries), (rngs, chains, τ))
         @info @sprintf("compiled the program of %d move entries in %.0f s", length(entries), t)
         t0 = time()
     end
@@ -111,6 +111,10 @@ function run_moves!(moves::DeviceMoves, rngs, chains; adapt::Bool)
     end
     return nothing
 end
+
+_device_entry(e) = Comrade.MHMoves(
+    Comrade.prepare_device(e.moves, Comrade.ComradeBase.ReactantEx()), e.blocks, e.τ, e.n, e.nmax
+)
 
 # The log density, the moves and their sweep counts are captured by the program, as constants.
 function _compile_moves(ℓ, entries, args)
@@ -133,7 +137,7 @@ function _move_chains(rngs, ℓ, entries, chains, τ)
     for (e, τe) in zip(entries, τ)
         draws = [Comrade.step_draws(e.moves, r, τe, e.nmax) for r in rngs]
         Θ, s = KineticSamplers.batch_chains(K, (;), Θ, stack(first.(draws)), stack(last.(draws))) do _, θ, steps, logu
-            Comrade.run_sweeps(ℓ.tpost, e.moves, θ, steps, logu, e.n)
+            Comrade.run_sweeps(ℓ.tpost, e.moves, e.blocks, θ, steps, logu, e.n)
         end
         stats = (stats..., s)
     end
