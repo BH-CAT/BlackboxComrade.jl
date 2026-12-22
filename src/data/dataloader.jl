@@ -27,9 +27,9 @@ function build_data_uvfits(
     # between consecutive records starts a new scan.
     if avg == "scan"
         scan_gap > 0 || error("scan_gap must be positive (seconds); got $scan_gap")
-        tavg = VLBI.GapBasedScans(; min_gap = Float64(scan_gap) * VLBIFiles.Unitful.u"s")
+        tavg = VLBIData.GapBasedScans(; min_gap = Float64(scan_gap) * VLBIFiles.Unitful.u"s")
     else
-        tavg = VLBI.FixedTimeIntervals(parse(Float64, avg) * VLBIFiles.Unitful.u"s")
+        tavg = VLBIData.FixedTimeIntervals(parse(Float64, avg) * VLBIFiles.Unitful.u"s")
     end
 
     # The array file describes the antenna feed-rotation parameters; when given we apply it
@@ -51,7 +51,7 @@ function build_data_uvfits(
     # `time_average` is. Rebuild it with the averaging strategy, so records averaged into
     # separate scans also get separate scan-segmented instrument parameters (see
     # ptiede/Comrade.jl#480).
-    avg == "scan" && (dvis = set_scans(dvis, VLBI.scan_intervals(tavg, VLBI.uvtable(uvd))))
+    avg == "scan" && (dvis = set_scans(dvis, VLBIData.scan_intervals(tavg, VLBIData.uvtable(uvd))))
     if !isnothing(IF)
         ifs = sort(unique(dvis.config.datatable.Fr))
         (IF isa Integer && 1 <= IF <= length(ifs)) ||
